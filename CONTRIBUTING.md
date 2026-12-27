@@ -69,6 +69,8 @@ npm run test:help
 npm run test:position
 npm run test:find
 npm run test:html-tables
+npm run test:external
+npm run test:rich
 ```
 
 脚本自行启动本地 Vite 服务，退出时关闭服务和隔离浏览器。它们分别覆盖文件往返与草稿恢复、真实 Ctrl+C/Ctrl+V 图文粘贴，以及异步粘贴与保存的竞态。文件选择和原生文件接口使用测试替身；图片请求使用固定样例，截图与日志写入 `work/qa`。原生文件授权、Android 系统文件选择与设备安装仍需单独验证。
@@ -90,6 +92,8 @@ Each script starts and stops its own local Vite server and isolated browser. The
 `test:html-tables` 验证表格内 HTML 列表中的 `<br>` 分隔、嵌套列表、视图切换及保存，覆盖三种主题和桌面/窄屏。可在命令后添加 `-- "本地文件路径"`，通过内存中的文件接口验证该文档，原文件保持不变。
 
 `test:html-tables` checks HTML list separators, nested lists, view switches and saving across all three themes and desktop/narrow layouts. Append `-- "local-file-path"` to exercise a local document through in-memory file interfaces while preserving the original file.
+
+`test:external` 模拟带稳定修改时间的文件句柄，检查无编辑自动刷新、修改冲突、差异预览和另存为。`test:rich` 使用真实 Chromium 验证安全的阅读视图渲染。可通过环境变量 `ROLLCAT_QA_CHROMIUM` 指定 Chromium 可执行文件。原生 Windows 需额外验证文件选择、外部保存和原子替换。
 
 ### 阅读、恢复与附件的开发约定 / Reading, recovery, and attachments
 

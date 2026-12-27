@@ -4,10 +4,13 @@ import test from 'node:test';
 import {
   buildMarkdownAstFindSnapshot,
   buildMappedTextBlocks,
+  createFindSpanMap,
   decodeFindReplaceEscapes,
   findMatchIndex,
   findTextMatches,
   mapVisibleFindSnapshotToSource,
+  mappedTextAllReplaceable,
+  mappedTextHasSeparator,
   mappedTextNodeId,
   mappedTextOffsetAtPosition,
   mappedTextRange,
@@ -427,4 +430,73 @@ test('converts string offsets to Toast UI one-based Markdown positions', () => {
   assert.deepEqual(offsetToMarkdownPosition(text, 4), [2, 1]);
   assert.deepEqual(offsetToMarkdownPosition(text, 6), [2, 3]);
   assert.deepEqual(offsetToMarkdownPosition(text, text.length), [3, 1]);
+});
+
+
+test('maps a million-character rich-text block in a single compact linear run', () => {
+  const text = '滚猫abcd'.repeat(166667).slice(0, 1000000);
+  const mapped = buildMappedTextBlocks([
+    { from: 10, to: 10 + text.length, parent: {}, segments: [{ text, from: 10 }] }
+  ]);
+
+  assert.equal(mapped.text, text);
+  assert.equal(mapped.spans.length, text.length);
+  assert.equal(mapped.spans.runCount, 1);
+  assert.deepEqual(mappedTextRange(mapped.spans, 999994, 1000000), [1000004, 1000010]);
+  assert.equal(mappedTextOffsetAtPosition(mapped.spans, 800010), 800000);
+  assert.deepEqual(mapped.spans[999999], { from: 1000009, to: 1000010, separator: false, replaceable: true });
+  assert.equal(mappedTextAllReplaceable(mapped.spans, 10, 1000000), true);
+  assert.equal(mappedTextHasSeparator(mapped.spans, 10, 1000000), false);
+});
+
+test('compact runs preserve unsafe separator and atom checks', () => {
+  const root = {};
+  const { spans } = buildMappedTextBlocks([
+    { from: 1, to: 5, parent: root, segments: [{ text: 'foo', from: 1 }, { text: '\uFFFC', from: 4, replaceable: false }] },
+    { from: 7, to: 10, parent: root, segments: [{ text: 'bar', from: 7 }] }
+  ]);
+  assert.equal(mappedTextAllReplaceable(spans, 0, 3), true);
+  assert.equal(mappedTextAllReplaceable(spans, 0, 4), false);
+  assert.equal(mappedTextHasSeparator(spans, 4, 8), true);
+  assert.deepEqual(mappedTextRange(spans, 4, 8), [5, 10]);
+  assert.deepEqual(mappedTextRange(spans.slice(1, 3), 0, 2), [2, 4]);
+});
+
+test('aligns compact reader runs spanning multiple DOM nodes and entity boundaries', () => {
+  const markdown = 'prefix &#x1F600; suffix';
+  const node = markdownNode('paragraph', {
+    children: [markdownNode('text', { literal: 'prefix 😀 suffix', sourcepos: [[1, 1], [1, markdown.length]] })]
+  });
+  node.id = 17;
+  const source = buildMarkdownAstFindSnapshot(markdown, markdownNode('document', { children: [node] }));
+  const spans = createFindSpanMap();
+  const domOne = {}, domTwo = {};
+  // A decoded astral entity consists of two UTF-16 units. Even if rendering
+  // places those units in separate nodes, the complete token must be replaced.
+  spans.appendLinear({ node: domOne, nodeId: 17, from: 0, to: 1, replaceable: false, separator: false }, 8);
+  spans.appendLinear({ node: domTwo, nodeId: 17, from: 0, to: 1, replaceable: false, separator: false }, 8);
+  const mapped = mapVisibleFindSnapshotToSource({ text: source.text, spans }, source);
+  assert.equal(source.text.length, 16);
+  const from = source.text.indexOf('😀');
+  assert.deepEqual(mappedTextRange(mapped.spans, from, from + 2), [7, 16]);
+  assert.equal(mappedTextRange(mapped.spans, from, from + 1), null);
+  assert.equal(mappedTextRange(mapped.spans, from + 1, from + 2), null);
+  assert.equal(mapped.spans[from].node, domOne);
+  assert.equal(mapped.spans[from + 1].node, domTwo);
+  assert.deepEqual(mappedTextRange(mapped.spans, 9, 16), [16, 23]);
+  assert.ok(mapped.spans.runCount <= 4);
+});
+
+test('reader compact mapping supports isolated safe substring inside callout output', () => {
+  const markdown = 'text';
+  const paragraph = markdownNode('paragraph', { children: [markdownNode('text', { literal: 'text', sourcepos: [[1, 1], [1, 4]] })] });
+  paragraph.id = 8;
+  const source = buildMarkdownAstFindSnapshot(markdown, markdownNode('document', { children: [paragraph] }));
+  const spans = createFindSpanMap();
+  spans.appendLinear({ nodeId: 8, node: {}, from: 0, to: 1 }, 10);
+  const mapped = mapVisibleFindSnapshotToSource({ text: 'Title text', spans }, source);
+  assert.equal(mappedTextRange(mapped.spans, 0, 5), null);
+  assert.deepEqual(mappedTextRange(mapped.spans, 6, 10), [0, 4]);
+  assert.equal(mappedTextRange(mapped.spans, 3, 10), null);
+  assert.equal(mapped.spans.runCount, 2);
 });

@@ -22,7 +22,7 @@ function checked(message) { checks.push(message); console.log(`PASS ${message}`)
 let browser;
 try {
   await server.listen();
-  browser = await chromium.launch({ channel: 'msedge', headless: true });
+  browser = await chromium.launch({ ...(process.env.ROLLCAT_QA_CHROMIUM ? { executablePath: process.env.ROLLCAT_QA_CHROMIUM } : { channel: 'msedge' }), headless: true });
   for (const document of documents) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
@@ -33,7 +33,7 @@ try {
       window.__qa = { saved: null, saves: 0 };
       window.showOpenFilePicker = async () => [{
         kind: 'file', name,
-        getFile: async () => new File([source], name),
+        getFile: async () => new File([source], name, { lastModified: 1 }),
         queryPermission: async () => 'granted',
         createWritable: async () => ({
           async write(value) {

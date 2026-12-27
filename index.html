@@ -93,6 +93,12 @@
         <ol class="outline-list" id="outlineList"></ol>
       </nav>
       <div class="workspace">
+        <div class="external-file-notice" id="externalFileNotice" hidden role="status" aria-live="polite">
+          <span id="externalFileNoticeText"></span>
+          <button type="button" id="externalFileCompare">查看差异</button>
+          <button type="button" id="externalFileReload">重新载入磁盘</button>
+          <button type="button" id="externalFileSaveCopy">另存为</button>
+        </div>
         <form class="find-replace-panel" id="findReplacePanel" role="search" aria-label="查找和替换" hidden>
           <div class="find-replace-row">
             <label for="findInput">查找</label>
@@ -126,6 +132,16 @@
       </div>
     </main>
   </div>
+
+  <dialog class="workspace-dialog external-compare-dialog" id="externalCompareDialog" aria-labelledby="externalCompareTitle">
+    <header class="workspace-dialog-header"><h2 id="externalCompareTitle">磁盘与当前文档差异</h2><button type="button" class="icon-button" id="externalCompareClose" aria-label="关闭">×</button></header>
+    <p id="externalCompareSummary" class="workspace-dialog-intro"></p>
+    <div class="external-compare-grid">
+      <section><h3>当前编辑内容</h3><pre id="externalCompareLocal"></pre></section>
+      <section><h3>磁盘文件</h3><pre id="externalCompareDisk"></pre></section>
+    </div>
+    <footer class="workspace-dialog-actions"><button type="button" id="externalCompareDone">关闭</button></footer>
+  </dialog>
 
   <dialog class="workspace-dialog" id="recentDialog" aria-labelledby="recentTitle">
     <header class="workspace-dialog-header"><div><div class="dialog-eyebrow">回到文档</div><h2 id="recentTitle">最近打开</h2></div><button class="icon-button" id="closeRecentButton" type="button" title="关闭（Esc）" aria-label="关闭最近打开">×</button></header>

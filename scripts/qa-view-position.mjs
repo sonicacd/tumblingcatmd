@@ -67,7 +67,7 @@ async function openFixture(content, name, viewport) {
     localStorage.setItem('rollcat-md.hide-startup-help', 'true');
     window.showOpenFilePicker = async () => [{
       kind: 'file', name,
-      async getFile() { return new File([Array.isArray(content) ? new Uint8Array(content) : content], name); },
+      async getFile() { return new File([Array.isArray(content) ? new Uint8Array(content) : content], name, { lastModified: 1 }); },
       async queryPermission() { return 'granted'; }
     }];
   }, { content, name });

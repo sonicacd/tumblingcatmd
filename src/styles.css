@@ -2767,3 +2767,76 @@ html.mobile-chrome-collapsed .mobile-chrome-toggle svg {
     transition: none;
   }
 }
+
+/* Rich Markdown (Reader and PNG export only). Original source nodes remain in
+   the Reader's DOM for search and are automatically revealed during Find. */
+.rich-math > .rich-visual,
+.rich-diagram > .rich-visual,
+.rich-diagram > .rich-source-toggle {
+  display: none;
+}
+.rich-math.rich-ready > .rich-visual {
+  display: inline;
+}
+.rich-math.rich-ready > .rich-source,
+.rich-diagram.rich-ready > .rich-source {
+  display: none;
+}
+.rich-math-display.rich-ready {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  margin-block: 0.6em;
+}
+.rich-math-display .katex-display {
+  margin: 0.2em 0;
+}
+.rich-diagram.rich-ready > .rich-visual {
+  display: block;
+  text-align: center;
+  padding: 10px;
+  margin-block: 0.5em;
+  border-radius: 7px;
+  background: #fff;
+}
+.rich-diagram > .rich-visual > img {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+}
+.rich-diagram.rich-ready > .rich-source-toggle {
+  display: block;
+  margin: 0 0 0.4em auto;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.76em;
+  opacity: 0.8;
+  cursor: pointer;
+}
+.rich-diagram.rich-show-source > .rich-source,
+.rich-find-open .rich-diagram.rich-ready > .rich-source {
+  display: block;
+}
+.rich-find-open .rich-math.rich-ready > .rich-source {
+  display: inline;
+  white-space: pre-wrap;
+}
+.rich-find-open .rich-math.rich-ready > .rich-visual,
+.rich-find-open .rich-diagram.rich-ready > .rich-visual {
+  display: none;
+}
+.rich-find-open .rich-diagram.rich-ready > .rich-source-toggle,
+.image-export-content .rich-source-toggle {
+  display: none !important;
+}
+.image-export-content .rich-diagram.rich-ready > .rich-source {
+  display: none !important;
+}
+.rich-error {
+  text-decoration: underline dotted;
+  text-decoration-color: #b45220;
+}

@@ -29,7 +29,7 @@ await app.addInitScript(() => {
   const files = new Map();
   window.__qa = { files, saves: 0, pastedTypes: [] };
   const handle = { name: 'clipboard-real.textpack', kind: 'file',
-    async getFile() { return new File([files.get(this.name)], this.name); },
+    async getFile() { return new File([files.get(this.name)], this.name, { lastModified: 1 }); },
     async queryPermission() { return 'granted'; }, async requestPermission() { return 'granted'; },
     async createWritable() { let bytes; return { async write(value) { bytes = new Uint8Array(value); },
       async close() { files.set('clipboard-real.textpack', bytes); window.__qa.saves++; } }; } };

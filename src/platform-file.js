@@ -39,7 +39,9 @@ export async function writeNativeDocument({
   filePath,
   content,
   writeFile,
-  invoke
+  invoke,
+  expectedVersion = null,
+  onVersion = () => {}
 }) {
   const isBinary = content instanceof Uint8Array;
 
@@ -48,9 +50,11 @@ export async function writeNativeDocument({
     return 'document-uri';
   }
 
-  await invoke(isBinary ? 'write_binary_file_atomic' : 'write_text_file_atomic', {
+  const result = await invoke(isBinary ? 'write_binary_file_atomic' : 'write_text_file_atomic', {
     path: filePath,
-    content: isBinary ? Array.from(content) : content
+    content: isBinary ? Array.from(content) : content,
+    ...(expectedVersion != null ? { expectedVersion } : {})
   });
+  onVersion(result ?? null);
   return 'atomic-path';
 }

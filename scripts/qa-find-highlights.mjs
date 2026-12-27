@@ -61,7 +61,7 @@ async function openFixture(content, name, viewport) {
     window.__findQA = { saved: null, saves: 0 };
     const handle = {
       kind: 'file', name,
-      async getFile() { return new File([content], name); },
+      async getFile() { return new File([content], name, { lastModified: 1 }); },
       async queryPermission() { return 'granted'; },
       async requestPermission() { return 'granted'; },
       async createWritable() {
@@ -350,7 +350,7 @@ async function runShortDocumentChecks(viewport) {
 
 try {
   await server.listen(); appUrl = server.resolvedUrls.local[0];
-  browser = await chromium.launch({ channel: 'msedge', headless: true });
+  browser = await chromium.launch({ ...(process.env.ROLLCAT_QA_CHROMIUM ? { executablePath: process.env.ROLLCAT_QA_CHROMIUM } : { channel: 'msedge' }), headless: true });
   await runSearchMatrix('desktop', desktop, false);
   await runSearchMatrix('narrow', narrow, false);
   await runSearchMatrix('large', desktop, true);

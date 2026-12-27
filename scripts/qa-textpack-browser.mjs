@@ -36,7 +36,7 @@ const server = await createServer({
 await server.listen();
 const appUrl = server.resolvedUrls.local[0];
 const browser = await chromium
-  .launch({ channel: "msedge", headless: true })
+  .launch({ ...(process.env.ROLLCAT_QA_CHROMIUM ? { executablePath: process.env.ROLLCAT_QA_CHROMIUM } : { channel: "msedge" }), headless: true })
   .catch(async (error) => {
     await server.close();
     throw error;
@@ -87,7 +87,7 @@ await page.addInitScript(
       name,
       kind: "file",
       async getFile() {
-        return new File([files.get(name)], name);
+        return new File([files.get(name)], name, { lastModified: 1 });
       },
       async queryPermission() {
         return "granted";

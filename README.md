@@ -106,6 +106,16 @@ token 数会显示为“约 N tokens”。这是不依赖网络或特定模型�
 
 “更多”→“最近打开”保留最近 20 篇文档及各自的视图和位置。再次打开时会尝试继续上次阅读；文件移动、删除，或系统文件授权失效后，需要重新选择文件。清除最近记录不会删除文档文件或恢复草稿。
 
+### 外部文件修改（待发布）
+
+Windows 本地文件及支持文件句柄的浏览器每约两秒检查磁盘文件的修改时间和大小，切回窗口时也会检查。无未保存更改时自动重新载入并尝试保持原有阅读位置；有未保存内容时保留草稿，显示差异预览并阻止旧版本覆盖磁盘文件。选择“另存为”可保留两份内容，或确认后重新载入磁盘版本。该功能不监控 Android 系统文档 URI 或不具备持久文件访问权限的浏览器文件输入；文件系统时间戳与大小均未改变的编辑也不保证被识别。差异预览不自动合并。
+
+### 数学公式与 Mermaid 图表
+
+普通文档的阅读模式支持 KaTeX 渲染的 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 公式，以及 `mermaid` 围栏代码块（如流程图、时序图）。公式文档打开后默认进入源码模式，避免所见即所得编辑器转换 TeX 反斜杠和标记；请在源码模式编辑，再切换阅读模式看效果。普通金额和行内代码保留原样。查找时展开可检索的文本，图表也可点击“查看图表源码”。
+
+公式与图表在实际需要时才加载本地渲染资源，无需联网。图表按不可信内容处理为无活动脚本的 SVG 图片，不执行链接回调或外部图片请求；自定义 Mermaid 初始化/前置配置、无效或过大的内容保留源码。为控制渲染压力，每次阅读排版最多处理 150 个公式（单个最多 4096 字符）和 24 个图表（单个最多 20000 字符）；超出部分不删除。大型文档的轻量可视区预览继续显示源码，分页图片导出在各批次按正常阅读渲染处理。包含跨 Markdown 复杂标记或多段空行的公式可能保留源码，建议使用独立公式块和规范的数学语法。
+
 ### 跳转到行与导出图片
 
 从“更多”选择“跳转到行”或按 `Ctrl+G`，输入行号后即可定位到当前文档的对应行。普通文档从所见即所得或阅读模式跳转时会切换到源码模式，以保证行号精确。
@@ -365,6 +375,16 @@ Switching views with the buttons or `Ctrl+1/2/3` uses the text currently on scre
 Outline is enabled and expanded by default. Use **Outline** to expand or collapse the chapter list, then select a heading to navigate to its section. Reading Settings also includes a separate **Enable Outline** preference that hides or restores the entire Outline entry point. Both preferences are remembered.
 
 **More → Recent Documents** retains the last 20 documents with each document's view and reading position. Reopening a document attempts to restore that context. Select the file again if it was moved or deleted, or if its system file permission expired. Clearing recent records leaves document files and recovery drafts intact.
+
+### External file changes (unreleased)
+
+Native Windows paths and supported browser file handles check file modification time and size roughly every two seconds and on focus. Clean documents reload; dirty documents retain local edits, offer a comparison preview and prevent stale saves. Save As another file to preserve both versions, or confirm reload. Android document URIs and browser file inputs are not monitored. Edits with identical filesystem metadata cannot be guaranteed to be detected. There is no automatic merge.
+
+### Math and Mermaid diagrams
+
+Reader mode for ordinary documents renders KaTeX expressions with `$...$`, `$$...$$`, `\(...\)`, or `\[...\]` and fenced `mermaid` diagrams. Math documents open in Source mode by default to avoid normalization of TeX backslashes and markers by WYSIWYG; edit in Source and switch to Reader to preview. Currency text and inline code stay ordinary text. Find temporarily reveals the searchable text; diagrams have a source toggle.
+
+Rich rendering is local and loaded only when needed. Mermaid is rendered as inert SVG images, without link callbacks or external image requests; custom configuration directives/front matter, invalid or oversized content fall back to source. A render batch handles up to 150 formulas (4096 characters each) and 24 diagrams (20000 characters each); additional content is preserved as source. Large-document live preview retains the syntax for performance; paginated image export uses normal rich rendering in bounded batches. Expressions spanning complex Markdown formatting or multiple paragraphs may fall back to source; use standard standalone math blocks for best fidelity.
 
 ### Go to Line and Image Export
 

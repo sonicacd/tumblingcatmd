@@ -26,7 +26,7 @@ async function fixture(name = 'original.textpack', content = emptyPack, { native
     const files = new Map([[name, new Uint8Array(bytes)]]), handles = new Map();
     window.__qa = { files, open: name, save: name, saves: 0 };
     const handle = name => {
-      if (!handles.has(name)) handles.set(name, { name, kind: 'file', async getFile() { return new File([files.get(name)], name); },
+      if (!handles.has(name)) handles.set(name, { name, kind: 'file', async getFile() { return new File([files.get(name)], name, { lastModified: 1 }); },
         async queryPermission() { return 'granted'; }, async requestPermission() { return 'granted'; },
         async createWritable() { let data; return { async write(value) { data = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value); },
           async close() { files.set(name, data); window.__qa.saves++; } }; } });

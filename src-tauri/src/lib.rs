@@ -47,7 +47,8 @@ async fn write_authorized_file_atomic(
     app: tauri::AppHandle,
     path: PathBuf,
     content: Vec<u8>,
-) -> Result<(), String> {
+    expected_version: Option<String>,
+) -> Result<Option<String>, String> {
     if !path.is_absolute() {
         return Err("拒绝保存到非绝对路径".to_string());
     }
@@ -56,7 +57,7 @@ async fn write_authorized_file_atomic(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        atomic_save::write_atomic(&path, &content).map_err(|error| format!("保存文件失败：{error}"))
+        atomic_save::write_atomic_if_unchanged(&path, &content, expected_version.as_deref()).map_err(|error| format!("保存文件失败：{error}"))
     })
     .await
     .map_err(|error| format!("保存任务失败：{error}"))?
@@ -67,8 +68,9 @@ async fn write_text_file_atomic(
     app: tauri::AppHandle,
     path: PathBuf,
     content: String,
-) -> Result<(), String> {
-    write_authorized_file_atomic(app, path, content.into_bytes()).await
+    expected_version: Option<String>,
+) -> Result<Option<String>, String> {
+    write_authorized_file_atomic(app, path, content.into_bytes(), expected_version).await
 }
 
 #[tauri::command]
@@ -76,8 +78,18 @@ async fn write_binary_file_atomic(
     app: tauri::AppHandle,
     path: PathBuf,
     content: Vec<u8>,
-) -> Result<(), String> {
-    write_authorized_file_atomic(app, path, content).await
+    expected_version: Option<String>,
+) -> Result<Option<String>, String> {
+    write_authorized_file_atomic(app, path, content, expected_version).await
+}
+
+#[tauri::command]
+async fn get_document_version(app: tauri::AppHandle, path: PathBuf) -> Result<Option<String>, String> {
+    if !path.is_absolute() || !app.fs_scope().is_allowed(&path) {
+        return Err("拒绝读取未经授权的文档信息".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || atomic_save::file_version(&path).map_err(|error| error.to_string()))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -128,6 +140,7 @@ pub fn run() {
         .plugin(document_media::init())
         .invoke_handler(tauri::generate_handler![
             get_initial_file,
+            get_document_version,
             take_opened_urls,
             write_text_file_atomic,
             write_binary_file_atomic,

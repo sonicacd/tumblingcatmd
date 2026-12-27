@@ -17,14 +17,161 @@ export function decodeFindReplaceEscapes(value) {
   });
 }
 
+// Text offsets are UTF-16 code-unit offsets, like String and ProseMirror.
+// Retain one run per contiguous literal / DOM text node instead of a JS object
+// per character. Non-linear tokens (entities, escaped characters, and block
+// separators) retain their exact source extent. Indexed reads keep the existing
+// span consumer contract without eagerly materializing the character spans.
+function spanAt(run, index) {
+  if (!run.linear) return run.span;
+  const delta = index - run.start;
+  const from = run.span.from + delta;
+  const to = run.span.to + delta;
+  return {
+    ...run.span,
+    from,
+    to,
+    ...(run.tokenMode ? { tokenId: `${from}:${to}` } : {})
+  };
+}
+
+function normalizeSliceIndex(index, length, fallback) {
+  if (index === undefined) return fallback;
+  const integer = Math.trunc(Number(index) || 0);
+  return integer < 0 ? Math.max(length + integer, 0) : Math.min(integer, length);
+}
+
+class FindSpanMap {
+  constructor() {
+    this.runs = [];
+    this.length = 0;
+  }
+
+  get runCount() { return this.runs.length; }
+
+  appendRun(span, length = 1, { linear = false, tokenMode = false } = {}) {
+    if (!length) return;
+    this.runs.push({ start: this.length, end: this.length + length, span, linear, tokenMode });
+    this.length += length;
+  }
+
+  appendLinear(span, length, { tokenMode = false } = {}) {
+    this.appendRun(span, length, { linear: true, tokenMode });
+  }
+
+  push(...spans) {
+    for (const span of spans) this.appendRun(span);
+    return this.length;
+  }
+
+  #firstRun(index) {
+    let low = 0;
+    let high = this.runs.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.runs[middle].end <= index) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+
+  get(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= this.length) return undefined;
+    const run = this.runs[this.#firstRun(index)];
+    return spanAt(run, index);
+  }
+
+  *rangeRuns(from = 0, to = this.length) {
+    const first = normalizeSliceIndex(from, this.length, 0);
+    const last = normalizeSliceIndex(to, this.length, this.length);
+    if (last <= first) return;
+    for (let index = this.#firstRun(first); index < this.runs.length; index += 1) {
+      const run = this.runs[index];
+      if (run.start >= last) break;
+      const start = Math.max(first, run.start);
+      yield {
+        ...run,
+        start,
+        end: Math.min(last, run.end),
+        span: spanAt(run, start)
+      };
+    }
+  }
+
+  slice(from = 0, to = this.length) {
+    const result = createFindSpanMap();
+    for (const run of this.rangeRuns(from, to)) {
+      result.appendRun(run.span, run.end - run.start, run);
+    }
+    return result;
+  }
+
+  every(predicate) {
+    for (const run of this.runs) {
+      for (let index = run.start; index < run.end; index += 1) {
+        if (!predicate(spanAt(run, index), index, this)) return false;
+      }
+    }
+    return true;
+  }
+}
+
+export function createFindSpanMap() {
+  const map = new FindSpanMap();
+  return new Proxy(map, {
+    get(target, property) {
+      if (typeof property === 'string' && /^(?:0|[1-9]\d*)$/.test(property)) {
+        return target.get(Number(property));
+      }
+      // Bind internal methods to the target so private methods work through
+      // the proxy. All ordinary consumers use the class API or indexed reads.
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  });
+}
+
+function* spanRuns(spans, from = 0, to = spans.length) {
+  if (typeof spans.rangeRuns === 'function') {
+    yield* spans.rangeRuns(from, to);
+    return;
+  }
+  const first = normalizeSliceIndex(from, spans.length, 0);
+  const last = normalizeSliceIndex(to, spans.length, spans.length);
+  for (let index = first; index < last; index += 1) {
+    yield { start: index, end: index + 1, span: spans[index], linear: false, tokenMode: false };
+  }
+}
+
+function copySpanRuns(result, spans, from = 0, to = spans.length, overrides = {}) {
+  for (const run of spanRuns(spans, from, to)) {
+    result.appendRun({ ...run.span, ...overrides }, run.end - run.start, run);
+  }
+}
+
+// These checks only inspect invariant per-run metadata, not individual offsets.
+export function mappedTextAllReplaceable(spans, from, to) {
+  for (const run of spanRuns(spans, from, to)) {
+    if (run.span.replaceable === false) return false;
+  }
+  return true;
+}
+
+export function mappedTextHasSeparator(spans, from, to) {
+  for (const run of spanRuns(spans, from, to)) {
+    if (run.span.separator) return true;
+  }
+  return false;
+}
+
 export function buildMappedTextBlocks(blocks) {
-  const spans = [];
-  let text = '';
+  const spans = createFindSpanMap();
+  const textParts = [];
   let previousBlock = null;
 
   blocks.forEach((block) => {
     if (previousBlock !== null) {
-      text += '\n';
+      textParts.push('\n');
       spans.push({
         from: previousBlock.to,
         to: block.from,
@@ -34,82 +181,75 @@ export function buildMappedTextBlocks(blocks) {
     }
 
     block.segments.forEach((segment) => {
-      text += segment.text;
-
-      for (let index = 0; index < segment.text.length; index += 1) {
-        spans.push({
-          from: segment.from + index,
-          to: segment.from + index + 1,
-          separator: false,
-          replaceable: segment.replaceable !== false
-        });
-      }
+      if (!segment.text.length) return;
+      textParts.push(segment.text);
+      spans.appendLinear({
+        from: segment.from,
+        to: segment.from + 1,
+        separator: false,
+        replaceable: segment.replaceable !== false
+      }, segment.text.length);
     });
 
     previousBlock = block;
   });
 
-  return { text, spans };
+  return { text: textParts.join(''), spans };
 }
 
 export function mappedTextRange(spans, from, to) {
-  const matched = spans.slice(from, to);
-  const first = matched[0];
-  const last = matched[matched.length - 1];
+  let first;
+  let previous;
+  let last;
 
-  if (!first || !last || matched.some((span) => span.replaceable === false)) {
-    return null;
+  for (const run of spanRuns(spans, from, to)) {
+    const current = run.span;
+    if (current.replaceable === false) return null;
+    first ??= current;
+
+    // Reader-mode spans carry leaf/token metadata. A replacement must stay
+    // inside one AST literal, without crossing raw Markdown syntax or slicing
+    // one half of a decoded entity. A linear run is internally contiguous; a
+    // repeated non-linear run belongs to one indivisible source token.
+    if (first.leafId !== undefined) {
+      if (current.leafId !== first.leafId) return null;
+      if (previous && previous.tokenId !== current.tokenId && previous.to !== current.from) return null;
+    }
+    last = spanAt(run, run.end - 1);
+    previous = last;
   }
 
-  // Reader-mode spans carry leaf/token metadata. A replacement must stay
-  // inside one AST literal: otherwise the raw range between its endpoints can
-  // contain Markdown delimiters, link destinations, or inline HTML tags.
-  if (first.leafId !== undefined) {
-    if (matched.some((span) => span.leafId !== first.leafId)) {
-      return null;
-    }
-
-    for (let index = 1; index < matched.length; index += 1) {
-      const previous = matched[index - 1];
-      const current = matched[index];
-      const sameToken = previous.tokenId === current.tokenId;
-
-      if (!sameToken && previous.to !== current.from) {
-        return null;
-      }
-    }
-
-    if (
-      (spans[from - 1]?.tokenId && spans[from - 1].tokenId === first.tokenId) ||
-      (spans[to]?.tokenId && spans[to].tokenId === last.tokenId)
-    ) {
-      return null;
-    }
-  }
+  if (!first || !last) return null;
+  if (first.leafId !== undefined && (
+    (spans[from - 1]?.tokenId && spans[from - 1].tokenId === first.tokenId) ||
+    (spans[to]?.tokenId && spans[to].tokenId === last.tokenId)
+  )) return null;
 
   return [first.from, last.to];
 }
 
 export function mappedTextOffsetAtPosition(spans, position) {
   const target = Math.max(0, Number(position) || 0);
-  let offset = 0;
-
-  while (offset < spans.length && spans[offset].to <= target) {
-    offset += 1;
+  for (const run of spanRuns(spans)) {
+    if (!(run.span.to <= target)) return run.start;
+    if (run.linear) {
+      const passed = Math.floor(target - run.span.to) + 1;
+      if (passed < run.end - run.start) return run.start + passed;
+    }
   }
-
-  return offset;
+  return spans.length;
 }
 
 export function mappedTextNodeId(spans, from, to) {
-  const nodeIds = new Set(
-    spans
-      .slice(from, to)
-      .map((span) => span.nodeId)
-      .filter((nodeId) => nodeId !== null && nodeId !== undefined)
-  );
-
-  return nodeIds.size === 1 ? [...nodeIds][0] : null;
+  let result = null;
+  for (const run of spanRuns(spans, from, to)) {
+    const id = run.span.nodeId;
+    if (id !== null && id !== undefined) {
+      if (result !== null && result !== id) return null;
+      result = id;
+    }
+  }
+  return result;
 }
 
 function markdownLineStarts(markdown) {
@@ -169,50 +309,47 @@ function decodeSourceEntity(entity) {
 
 function decodeMarkdownSourceSpans(source, sourceStart) {
   const text = [];
-  const spans = [];
-  let index = 0;
+  const spans = createFindSpanMap();
+  const specialPattern = /[\\&]/g;
+  const entityPattern = /&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/iy;
+  let plainStart = 0;
 
-  while (index < source.length) {
-    if (source[index] === '\\' && index + 1 < source.length) {
-      text.push(source[index + 1]);
-      spans.push({
-        from: sourceStart + index,
-        to: sourceStart + index + 2,
-        tokenId: `${sourceStart + index}:${sourceStart + index + 2}`
-      });
-      index += 2;
-      continue;
-    }
+  const appendPlain = (end) => {
+    if (end <= plainStart) return;
+    const from = sourceStart + plainStart;
+    text.push(source.slice(plainStart, end));
+    spans.appendLinear({ from, to: from + 1 }, end - plainStart, { tokenMode: true });
+  };
 
-    if (source[index] === '&') {
-      const entity = source.slice(index).match(/^&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/i)?.[0];
-
+  for (let special; (special = specialPattern.exec(source));) {
+    const index = special.index;
+    let decoded;
+    let rawLength;
+    if (special[0] === '\\' && index + 1 < source.length) {
+      decoded = source[index + 1];
+      rawLength = 2;
+    } else if (special[0] === '&') {
+      entityPattern.lastIndex = index;
+      const entity = entityPattern.exec(source)?.[0];
       if (entity) {
-        const decoded = decodeSourceEntity(entity);
-
-        if (decoded !== entity) {
-          const from = sourceStart + index;
-          const to = from + entity.length;
-
-          for (let offset = 0; offset < decoded.length; offset += 1) {
-            text.push(decoded[offset]);
-            spans.push({ from, to, tokenId: `${from}:${to}` });
-          }
-          index += entity.length;
-          continue;
+        const value = decodeSourceEntity(entity);
+        if (value !== entity) {
+          decoded = value;
+          rawLength = entity.length;
         }
       }
     }
+    if (rawLength === undefined) continue;
 
-    text.push(source[index]);
-    spans.push({
-      from: sourceStart + index,
-      to: sourceStart + index + 1,
-      tokenId: `${sourceStart + index}:${sourceStart + index + 1}`
-    });
-    index += 1;
+    appendPlain(index);
+    const from = sourceStart + index;
+    const to = from + rawLength;
+    text.push(decoded);
+    spans.appendRun({ from, to, tokenId: `${from}:${to}` }, decoded.length);
+    plainStart = index + rawLength;
+    specialPattern.lastIndex = plainStart;
   }
-
+  appendPlain(source.length);
   return { text: text.join(''), spans };
 }
 
@@ -239,14 +376,9 @@ function mapMarkdownLiteral(markdown, lineStarts, node) {
   const literalIndex = source.indexOf(literal);
   if (literalIndex >= 0 && source.lastIndexOf(literal) === literalIndex) {
     sourceStart += literalIndex;
-    return {
-      text: literal,
-      spans: Array.from({ length: literal.length }, (_, index) => ({
-        from: sourceStart + index,
-        to: sourceStart + index + 1,
-        tokenId: `${sourceStart + index}:${sourceStart + index + 1}`
-      }))
-    };
+    const spans = createFindSpanMap();
+    spans.appendLinear({ from: sourceStart, to: sourceStart + 1 }, literal.length, { tokenMode: true });
+    return { text: literal, spans };
   }
 
   // ToastMark can end an escaped text node at the backslash instead of the
@@ -278,7 +410,7 @@ function mapMarkdownLiteral(markdown, lineStarts, node) {
 export function buildMarkdownAstFindSnapshot(markdown, root) {
   const lineStarts = markdownLineStarts(markdown);
   const textParts = [];
-  const spans = [];
+  const spans = createFindSpanMap();
   const excludedContainers = new Set([
     'customBlock',
     'customInline',
@@ -385,14 +517,11 @@ export function buildMarkdownAstFindSnapshot(markdown, root) {
     leafSequence += 1;
 
     textParts.push(visibleText);
-    visibleSpans.forEach((span) => {
-      spans.push({
-        ...span,
-        leafId,
-        nodeId,
-        separator: false,
-        replaceable: true
-      });
+    copySpanRuns(spans, visibleSpans, 0, visibleSpans.length, {
+      leafId,
+      nodeId,
+      separator: false,
+      replaceable: true
     });
     previousSpan = visibleSpans[visibleSpans.length - 1];
   };
@@ -471,102 +600,105 @@ export function buildMarkdownAstFindSnapshot(markdown, root) {
   return { text: textParts.join(''), spans };
 }
 
+function groupSnapshotRuns(snapshot, invalidIds, requireReplaceable = false) {
+  const groups = new Map();
+  for (const run of spanRuns(snapshot.spans)) {
+    const { span } = run;
+    if (span.nodeId === null || span.nodeId === undefined || span.separator ||
+      (requireReplaceable && span.replaceable === false)) continue;
+    const nodeId = Number(span.nodeId);
+    if (!Number.isFinite(nodeId) || invalidIds.has(nodeId)) continue;
+    let group = groups.get(nodeId);
+    if (!group) {
+      group = { runs: [], textParts: [], leafIds: new Set(), length: 0 };
+      groups.set(nodeId, group);
+    }
+    group.runs.push(run);
+    group.textParts.push(snapshot.text.slice(run.start, run.end));
+    group.leafIds.add(span.leafId);
+    group.length += run.end - run.start;
+  }
+  return groups;
+}
+
 export function mapVisibleFindSnapshotToSource(
   visibleSnapshot,
   sourceSnapshot,
   { invalidNodeIds = [] } = {}
 ) {
   const invalidIds = new Set(invalidNodeIds.map((nodeId) => Number(nodeId)));
-  const mappedSpans = visibleSnapshot.spans.map((span) => ({
-    ...span,
-    replaceable: false
-  }));
-  const visibleGroups = new Map();
-  const sourceGroups = new Map();
+  const visibleGroups = groupSnapshotRuns(visibleSnapshot, invalidIds);
+  const sourceGroups = groupSnapshotRuns(sourceSnapshot, invalidIds, true);
+  const patches = [];
 
-  visibleSnapshot.spans.forEach((span, index) => {
-    if (span.nodeId === null || span.nodeId === undefined || span.separator) {
-      return;
-    }
+  sourceGroups.forEach((sourceGroup, nodeId) => {
+    const visibleGroup = visibleGroups.get(nodeId);
+    if (!visibleGroup?.length) return;
 
-    const nodeId = Number(span.nodeId);
-    if (!Number.isFinite(nodeId) || invalidIds.has(nodeId)) {
-      return;
-    }
-
-    const indices = visibleGroups.get(nodeId) || [];
-    indices.push(index);
-    visibleGroups.set(nodeId, indices);
-  });
-
-  sourceSnapshot.spans.forEach((span, index) => {
-    if (
-      span.nodeId === null ||
-      span.nodeId === undefined ||
-      span.separator ||
-      span.replaceable === false
-    ) {
-      return;
-    }
-
-    const nodeId = Number(span.nodeId);
-    if (!Number.isFinite(nodeId) || invalidIds.has(nodeId)) {
-      return;
-    }
-
-    const indices = sourceGroups.get(nodeId) || [];
-    indices.push(index);
-    sourceGroups.set(nodeId, indices);
-  });
-
-  sourceGroups.forEach((sourceIndices, nodeId) => {
-    const visibleIndices = visibleGroups.get(nodeId);
-
-    if (!visibleIndices?.length) {
-      return;
-    }
-
-    const visibleText = visibleIndices
-      .map((index) => visibleSnapshot.text[index])
-      .join('');
-    const sourceText = sourceIndices
-      .map((index) => sourceSnapshot.text[index])
-      .join('');
-    const leafIds = new Set(
-      sourceIndices.map((index) => sourceSnapshot.spans[index].leafId)
-    );
+    const visibleText = visibleGroup.textParts.join('');
+    const sourceText = sourceGroup.textParts.join('');
     let visibleOffset = visibleText === sourceText ? 0 : -1;
 
     // A transformed block (notably an Obsidian callout) can leave one safe
     // source leaf as a unique substring of its DOM owner. Anything more
     // ambiguous stays find-only.
-    if (visibleOffset < 0 && leafIds.size === 1 && sourceText) {
+    if (visibleOffset < 0 && sourceGroup.leafIds.size === 1 && sourceText) {
       const first = visibleText.indexOf(sourceText);
-      if (first >= 0 && visibleText.indexOf(sourceText, first + 1) < 0) {
-        visibleOffset = first;
+      if (first >= 0 && visibleText.indexOf(sourceText, first + 1) < 0) visibleOffset = first;
+    }
+    if (visibleOffset < 0 || visibleOffset + sourceGroup.length > visibleGroup.length) return;
+
+    // Align the two run lists by logical character counts rather than building
+    // per-character index arrays. Boundaries in one list may split the other;
+    // indivisible entities retain the same token ID across any such split.
+    let visibleRunIndex = 0;
+    while (visibleOffset >= visibleGroup.runs[visibleRunIndex].end - visibleGroup.runs[visibleRunIndex].start) {
+      const run = visibleGroup.runs[visibleRunIndex++];
+      visibleOffset -= run.end - run.start;
+    }
+    for (const sourceRun of sourceGroup.runs) {
+      let sourceIndex = sourceRun.start;
+      while (sourceIndex < sourceRun.end) {
+        const visibleRun = visibleGroup.runs[visibleRunIndex];
+        const visibleIndex = visibleRun.start + visibleOffset;
+        const length = Math.min(sourceRun.end - sourceIndex, visibleRun.end - visibleIndex);
+        const sourceSpan = spanAt(sourceRun, sourceIndex);
+        const visibleSpan = spanAt(visibleRun, visibleIndex);
+        patches.push({
+          start: visibleIndex,
+          end: visibleIndex + length,
+          linear: sourceRun.linear,
+          tokenMode: sourceRun.tokenMode,
+          span: {
+            ...visibleSpan,
+            from: sourceSpan.from,
+            to: sourceSpan.to,
+            leafId: sourceSpan.leafId,
+            tokenId: sourceSpan.tokenId,
+            replaceable: true
+          }
+        });
+        sourceIndex += length;
+        visibleOffset += length;
+        if (visibleIndex + length === visibleRun.end) {
+          visibleRunIndex += 1;
+          visibleOffset = 0;
+        }
       }
     }
-
-    if (visibleOffset < 0 || visibleOffset + sourceIndices.length > visibleIndices.length) {
-      return;
-    }
-
-    sourceIndices.forEach((sourceIndex, offset) => {
-      const visibleIndex = visibleIndices[visibleOffset + offset];
-      const visibleSpan = mappedSpans[visibleIndex];
-      const sourceSpan = sourceSnapshot.spans[sourceIndex];
-
-      mappedSpans[visibleIndex] = {
-        ...visibleSpan,
-        from: sourceSpan.from,
-        to: sourceSpan.to,
-        leafId: sourceSpan.leafId,
-        tokenId: sourceSpan.tokenId,
-        replaceable: true
-      };
-    });
   });
 
+  // Every group maps at most one source to the same DOM run. Sort once so
+  // untouched regions and mapped patches can be copied in a single forward pass.
+  patches.sort((left, right) => left.start - right.start);
+  const mappedSpans = createFindSpanMap();
+  let offset = 0;
+  for (const patch of patches) {
+    copySpanRuns(mappedSpans, visibleSnapshot.spans, offset, patch.start, { replaceable: false });
+    mappedSpans.appendRun(patch.span, patch.end - patch.start, patch);
+    offset = patch.end;
+  }
+  copySpanRuns(mappedSpans, visibleSnapshot.spans, offset, visibleSnapshot.spans.length, { replaceable: false });
   return { text: visibleSnapshot.text, spans: mappedSpans };
 }
 
@@ -587,24 +719,18 @@ export function findTextMatches(text, query, { caseSensitive = false } = {}) {
 }
 
 export function findMatchIndex(matches, offset = 0, direction = 1) {
-  if (!matches.length) {
-    return -1;
-  }
-
+  if (!matches.length) return -1;
   const anchor = Math.max(0, Number(offset) || 0);
-
-  if (direction < 0) {
-    for (let index = matches.length - 1; index >= 0; index -= 1) {
-      if (matches[index].to <= anchor) {
-        return index;
-      }
-    }
-
-    return matches.length - 1;
+  let low = 0;
+  let high = matches.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const preceding = direction < 0 ? matches[middle].to <= anchor : matches[middle].from < anchor;
+    if (preceding) low = middle + 1;
+    else high = middle;
   }
-
-  const index = matches.findIndex((match) => match.from >= anchor);
-  return index === -1 ? 0 : index;
+  if (direction < 0) return low === 0 ? matches.length - 1 : low - 1;
+  return low === matches.length ? 0 : low;
 }
 
 export function replaceAllText(text, matches, replacement) {

@@ -1,5 +1,15 @@
 # 更新记录 / Changelog
 
+## Unreleased / 待发布
+
+- 外部文件修改：Windows 原生路径和支持文件句柄的浏览器检测磁盘修改，干净文档自动重新载入并尝试恢复原视图及阅读位置；有未保存内容时显示差异预览，拒绝覆盖旧版本并提供另存为或确认重新载入。原生原子保存同时核对文件版本。该检测基于文件大小及修改时间；Android 系统文档 URI 和浏览器文件输入暂不监测。
+- 查找映射采用紧凑连续区间，保留原有源码位置、选区高亮及替换边界，降低长文查找分配的内存。
+- 普通文档阅读视图支持 LaTeX 公式及 Mermaid 围栏图表；依赖按需加载，源文件保留原始 Markdown，失败时保留源文。普通公式文档默认进入源码模式，避免所见即所得编辑器改写 TeX；大文档仍使用轻量预览；分页图片导出尝试按块渲染公式及图表。
+
+- External edits: tracked native desktop paths and browser file handles reload clean documents; dirty documents show a comparison preview, refuse stale overwrites and offer Save As or confirmed reload. Native atomic writes check the expected metadata version. Android document URIs and browser file inputs are not monitored.
+- Compact range-based Find mappings preserve source positions, highlight and replace behavior without per-character objects.
+- Ordinary Reader mode renders LaTeX formulas and fenced Mermaid diagrams on demand, preserving source and falling back on errors. Formula documents open in Source mode to avoid WYSIWYG TeX normalization; large live previews retain syntax; chunked image export attempts rich rendering.
+
 ## 0.5.6
 
 ### 表格内 HTML 列表兼容 / HTML Lists in Tables

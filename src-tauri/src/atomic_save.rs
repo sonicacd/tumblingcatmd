@@ -16,6 +16,33 @@ pub(crate) fn write_atomic(target: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with(target, contents, replace_file_atomic)
 }
 
+// Metadata is sufficient for regular editor writes and avoids hashing large
+// files on every poll. A missing file is different from an untracked file.
+pub(crate) fn file_version(target: &Path) -> io::Result<Option<String>> {
+    match fs::metadata(target) {
+        Ok(metadata) if metadata.is_file() => {
+            let modified = metadata.modified()?;
+            let duration = modified.duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+            Ok(Some(format!("{}:{}:{}", metadata.len(), duration.as_secs(), duration.subsec_nanos())))
+        }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "不是文档文件")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn write_atomic_if_unchanged(target: &Path, contents: &[u8], expected: Option<&str>) -> io::Result<Option<String>> {
+    write_atomic_with(target, contents, |temporary, destination| {
+        if let Some(expected) = expected {
+            if file_version(destination)?.as_deref() != Some(expected) {
+                return Err(io::Error::other("磁盘文件已被外部修改，请重新载入或另存为其他文件。"));
+            }
+        }
+        replace_file_atomic(temporary, destination)
+    })?;
+    file_version(target)
+}
+
 fn write_atomic_with<F>(target: &Path, contents: &[u8], replace: F) -> io::Result<()>
 where
     F: FnOnce(&Path, &Path) -> io::Result<()>,
@@ -302,6 +329,31 @@ mod tests {
             1,
             "temporary and backup files should be cleaned up"
         );
+    }
+
+    #[test]
+    fn guarded_save_rejects_external_changes_and_leaves_disk_intact() {
+        let directory = TestDirectory::new();
+        let target = directory.join("shared.md");
+        fs::write(&target, b"original").unwrap();
+        let expected = file_version(&target).unwrap().unwrap();
+        fs::write(&target, b"external editor content").unwrap();
+        let result = write_atomic_if_unchanged(&target, b"my draft", Some(&expected));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"external editor content");
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn guarded_save_returns_new_version_and_rejects_removed_file() {
+        let directory = TestDirectory::new();
+        let target = directory.join("shared.md");
+        let first = write_atomic_if_unchanged(&target, b"first", None).unwrap().unwrap();
+        let next = write_atomic_if_unchanged(&target, b"second content", Some(&first)).unwrap().unwrap();
+        assert_ne!(first, next);
+        fs::remove_file(&target).unwrap();
+        assert!(write_atomic_if_unchanged(&target, b"don't recreate", Some(&next)).is_err());
+        assert!(!target.exists());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { toBlob as elementToBlob } from 'html-to-image';
+import { toBlob as elementToBlob, getFontEmbedCSS } from 'html-to-image';
 
 import {
   DEFAULT_IMAGE_EXPORT_PAGE_HEIGHT,
@@ -201,7 +201,7 @@ async function inlineExportImages(contents, inlineImages, options) {
   };
 }
 
-async function renderRange({ viewport, mount, range, signal, backgroundColor }) {
+async function renderRange({ viewport, mount, range, signal, backgroundColor, fontEmbedCSS = '' }) {
   throwIfAborted(signal);
   const height = Math.min(
     DEFAULT_IMAGE_EXPORT_PAGE_HEIGHT,
@@ -216,7 +216,7 @@ async function renderRange({ viewport, mount, range, signal, backgroundColor }) 
     pixelRatio: DEFAULT_IMAGE_EXPORT_SCALE,
     backgroundColor,
     imagePlaceholder: TRANSPARENT_PIXEL,
-    fontEmbedCSS: '',
+    fontEmbedCSS,
     skipAutoScale: true,
     fetchRequestInit: signal ? { signal } : undefined
   });
@@ -242,6 +242,12 @@ async function renderPreparedContents({
   prepareExportContents(contents);
   await (document.fonts?.ready || Promise.resolve());
   await waitForImages(contents, { signal });
+  // KaTeX uses bundled web fonts. Rasterization via an SVG foreignObject needs
+  // these fonts embedded; ordinary documents keep the no-font-fetch fast path.
+  const fontEmbedCSS = contents.querySelector('.rich-ready .katex')
+    ? await getFontEmbedCSS(contents, { preferredFontFormat: 'woff2' })
+    : '';
+  throwIfAborted(signal);
   const contentHeight = Math.max(1, Math.ceil(contents.scrollHeight));
   const { boundaries, orphanHeadingBoundaries } = collectVisualPageBoundaries(
     contents,
@@ -273,7 +279,8 @@ async function renderPreparedContents({
       mount,
       range,
       signal,
-      backgroundColor
+      backgroundColor,
+      fontEmbedCSS
     });
     const cssHeight = Math.min(
       DEFAULT_IMAGE_EXPORT_PAGE_HEIGHT,

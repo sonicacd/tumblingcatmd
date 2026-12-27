@@ -34,7 +34,9 @@
     "test:help": "node scripts/qa-startup-help.mjs",
     "test:position": "node scripts/qa-view-position.mjs",
     "test:find": "node scripts/qa-find-highlights.mjs",
-    "test:html-tables": "node scripts/qa-html-table-lists.mjs"
+    "test:html-tables": "node scripts/qa-html-table-lists.mjs",
+    "test:external": "node scripts/qa-external-file.mjs",
+    "test:rich": "node scripts/qa-rich-markdown.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",
@@ -52,6 +54,8 @@
     "dompurify": "3.4.12",
     "fflate": "^0.8.3",
     "html-to-image": "^1.11.13",
+    "katex": "^0.19.4",
+    "mermaid": "^13.0.0",
     "prosemirror-model": "1.25.10"
   },
   "overrides": {

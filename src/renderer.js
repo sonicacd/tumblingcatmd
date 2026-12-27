@@ -58,6 +58,9 @@ import {
   reduceMobileChrome
 } from './mobile-chrome.js';
 import {
+  createFindSpanMap,
+  mappedTextAllReplaceable,
+  mappedTextHasSeparator,
   buildMarkdownAstFindSnapshot,
   buildMappedTextBlocks,
   decodeFindReplaceEscapes,
@@ -101,6 +104,9 @@ import { isStartupHelpHidden, storeStartupHelpHidden } from './startup-help.js';
 import { calloutEditorPlugin } from './editor-callouts.js';
 import { captureSelectedContent, renderSelectedImage } from './selection-image.js';
 import './styles.css';
+import './external-file.css';
+import { enhanceRichMarkdown, setRichMarkdownFindMode, scanMath } from './rich-markdown.js';
+import { browserFileVersion, readStableFile, isSameNativePath, assertBrowserVersion, createExternalFileMonitor, differencePreview, FILE_CHANGED_MESSAGE } from './external-file.js';
 
 const initialTheme = applyTheme(readStoredTheme(), { persist: false });
 document.documentElement.classList.toggle(
@@ -265,6 +271,7 @@ const state = {
   draftId: crypto.randomUUID(),
   currentFilePath: null,
   currentFileWritable: false,
+  fileVersion: null,
   browserFileHandle: null,
   textPack: null,
   isDirty: false,
@@ -276,6 +283,7 @@ const state = {
   revision: 0,
   savedRevision: 0,
   openRequestId: 0,
+  pendingOpenRequestId: null,
   activeSaveCount: 0,
   mobileChrome: createMobileChromeState({ mobile: mobileLayoutQuery.matches }),
   lastSavedContent: initialMarkdown,
@@ -686,7 +694,14 @@ function getCurrentMarkdown() {
     return largeFileEditor.state.doc.toString();
   }
 
+  // Toast UI's WYSIWYG serializer may escape TeX and normalize HTML when
+  // the source has never been edited. Read/export the actual original text.
+  if (state.revision === state.savedRevision && state.lastSavedContent !== null) return state.lastSavedContent;
   return editor.getMarkdown();
+}
+
+function hasRichMath(markdown) {
+  return /\$|\\[[(]/.test(markdown) && scanMath(markdown).length > 0;
 }
 
 function getDisplayName(filePath) {
@@ -704,19 +719,39 @@ async function decodeOpenedDocument(bytes, filePath) {
   }), byteSize: bytes.byteLength, textPack: null };
 }
 
+async function readNativeTrackedDocument(filePath) {
+  if (isUriBackedFilePath(filePath)) {
+    return { bytes: await readFile(filePath), fileVersion: null };
+  }
+  return readStableFile(() => invoke('get_document_version', { path: filePath }), () => readFile(filePath));
+}
+
+async function readBrowserTrackedDocument(handle) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const file = await handle.getFile();
+    const fileVersion = browserFileVersion(file);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (fileVersion == null || fileVersion === browserFileVersion(await handle.getFile())) {
+      return { bytes, fileVersion };
+    }
+  }
+  throw new Error('文件正在被其他程序修改，请稍后重新打开。');
+}
+
 async function openBrowserFileWithPicker() {
   const [handle] = await window.showOpenFilePicker({
     multiple: false,
     types: browserFileTypes
   });
-  const file = await handle.getFile();
   setStatus('正在读取文件…');
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const decoded = await decodeOpenedDocument(bytes, file.name);
+  const { bytes, fileVersion } = await readBrowserTrackedDocument(handle);
+  const fileName = handle.name || (await handle.getFile()).name;
+  const decoded = await decodeOpenedDocument(bytes, fileName);
 
   return {
     canceled: false,
-    filePath: file.name,
+    filePath: fileName,
+    fileVersion,
     ...decoded,
     browserFileHandle: handle
   };
@@ -832,23 +867,34 @@ async function openMarkdownFile() {
   }
 
   setStatus('正在读取文件…');
-  const bytes = await readFile(filePath);
+  const { bytes, fileVersion } = await readNativeTrackedDocument(filePath);
   return {
     canceled: false,
     filePath,
+    fileVersion,
     ...await decodeOpenedDocument(bytes, filePath)
   };
 }
 
-async function saveBrowserFileWithHandle(handle, content) {
+async function saveBrowserFileWithHandle(handle, content, expectedVersion = null) {
+  await assertBrowserVersion(handle, expectedVersion);
   const writable = await handle.createWritable();
-  await writable.write(content);
-  await writable.close();
+  try {
+    await writable.write(content);
+    await assertBrowserVersion(handle, expectedVersion);
+    await writable.close();
+  } catch (error) {
+    try { await writable.abort(); } catch { /* Already closed or unsupported. */ }
+    throw error;
+  }
 
+  let fileVersion = null;
+  try { fileVersion = browserFileVersion(await handle.getFile()); } catch { /* Provider already committed the write. */ }
   return {
     canceled: false,
     filePath: handle.name,
-    browserFileHandle: handle
+    browserFileHandle: handle,
+    fileVersion
   };
 }
 
@@ -893,11 +939,11 @@ async function prepareDocumentSave({ content, textPack, sourcePath, targetName, 
   return { content: await encodeTextPack(textPack, content), serializedContent: content, textPack };
 }
 
-async function saveBrowserFile({ filePath, content, saveAs, browserFileHandle, textPack, sourcePath, targetFormat }) {
+async function saveBrowserFile({ filePath, content, saveAs, browserFileHandle, textPack, sourcePath, targetFormat, expectedVersion }) {
   const prepare = (targetName) => prepareDocumentSave({ content, textPack, sourcePath, targetName, targetFormat });
   if (!saveAs && browserFileHandle?.createWritable) {
     const prepared = await prepare(browserFileHandle.name);
-    return { ...await saveBrowserFileWithHandle(browserFileHandle, prepared.content), ...prepared };
+    return { ...await saveBrowserFileWithHandle(browserFileHandle, prepared.content, expectedVersion), ...prepared };
   }
 
   if (window.showSaveFilePicker) {
@@ -908,7 +954,8 @@ async function saveBrowserFile({ filePath, content, saveAs, browserFileHandle, t
       });
 
       const prepared = await prepare(handle.name);
-      return { ...await saveBrowserFileWithHandle(handle, prepared.content), ...prepared };
+      const sameEntry = browserFileHandle && (handle === browserFileHandle || await handle.isSameEntry?.(browserFileHandle));
+      return { ...await saveBrowserFileWithHandle(handle, prepared.content, sameEntry ? expectedVersion : null), ...prepared };
     } catch (error) {
       if (error.name === 'AbortError') {
         return { canceled: true };
@@ -937,7 +984,8 @@ async function saveMarkdownFile({
   fileWritable,
   textPack,
   sourcePath,
-  targetFormat
+  targetFormat,
+  expectedVersion
 }) {
   if (!isTauriRuntime()) {
     return saveBrowserFile({
@@ -945,7 +993,7 @@ async function saveMarkdownFile({
       content,
       saveAs,
       browserFileHandle,
-      textPack, sourcePath, targetFormat
+      textPack, sourcePath, targetFormat, expectedVersion
     });
   }
 
@@ -965,13 +1013,16 @@ async function saveMarkdownFile({
   }
 
   const prepared = await prepareDocumentSave({ content, textPack, sourcePath, targetName: targetPath, targetFormat });
+  let fileVersion = null;
   await writeNativeDocument({
     filePath: targetPath,
     content: prepared.content,
     writeFile,
-    invoke
+    invoke,
+    expectedVersion: isSameNativePath(targetPath, filePath) ? expectedVersion : null,
+    onVersion: (version) => { fileVersion = version; }
   });
-  return { canceled: false, filePath: targetPath, fileWritable: true, ...prepared };
+  return { canceled: false, filePath: targetPath, fileWritable: true, fileVersion, ...prepared };
 }
 
 function imageExportFileType(fileName) {
@@ -1034,6 +1085,7 @@ async function renderImageExportChunk(markdown, mount) {
     customHTMLSanitizer: sanitizeMarkdownHTML
   });
   enhanceRenderedMarkdown(mount);
+  await enhanceRichMarkdown(mount, { markdown, ast: chunkViewer.toastMark?.getRootNode?.() });
   const contents = mount.querySelector('.toastui-editor-contents');
   return {
     contents,
@@ -1164,9 +1216,8 @@ async function startImageExport() {
         output = { ...output, ...archiveOutput, filePath: targetPath };
       }
     } else {
-      if (state.mode !== 'reader') {
-        refreshReader();
-      }
+      await (state.mode !== 'reader' ? refreshReader() : enhanceRichMarkdown(viewerElement, { markdown: getCurrentMarkdown(), ast: viewer.toastMark?.getRootNode?.() }));
+      setRichMarkdownFindMode(viewerElement, false);
       const contents = viewerElement.querySelector('.toastui-editor-contents');
       if (!contents) {
         throw new Error('没有可导出的 Markdown 内容');
@@ -1278,6 +1329,7 @@ async function startImageExport() {
         console.warn('清理图片导出临时文件失败', error);
       }
     }
+    setRichMarkdownFindMode(viewerElement, isFindReplaceOpen());
     imageExportAbortController = null;
     imageExportInProgress = false;
     controls.exportImageButton.disabled = false;
@@ -1301,7 +1353,7 @@ async function openInitialLaunchFile() {
     }
 
     setStatus('正在读取启动文件…');
-    const bytes = await readFile(result.filePath);
+    const { bytes, fileVersion } = await readNativeTrackedDocument(result.filePath);
     const decoded = await decodeOpenedDocument(bytes, result.filePath);
 
     if (!canApplyOpenRequest(request)) {
@@ -1310,6 +1362,7 @@ async function openInitialLaunchFile() {
 
     openDocument({
       ...result,
+      fileVersion,
       ...decoded
     });
   } catch (error) {
@@ -1319,7 +1372,7 @@ async function openInitialLaunchFile() {
 
     setStatus('启动文件打开失败');
     window.alert(`打开启动文件失败：${error.message || error}`);
-  }
+  } finally { finishOpenRequest(request); }
 }
 
 let lastExternalOpen = { uri: null, time: 0 };
@@ -1348,7 +1401,7 @@ async function openExternalFileUrls(urls) {
 
   try {
     setStatus('正在读取外部文件…');
-    const bytes = await readFile(filePath);
+    const { bytes, fileVersion } = await readNativeTrackedDocument(filePath);
     const decoded = await decodeOpenedDocument(bytes, filePath);
 
     if (!canApplyOpenRequest(request)) {
@@ -1357,6 +1410,7 @@ async function openExternalFileUrls(urls) {
 
     openDocument({
       filePath,
+      fileVersion,
       ...decoded,
       fileWritable: false
     });
@@ -1369,7 +1423,7 @@ async function openExternalFileUrls(urls) {
     setStatus('打开外部文件失败');
     window.alert(`打开外部文件失败：${error.message || error}`);
     return false;
-  }
+  } finally { finishOpenRequest(request); }
 }
 
 async function initializeNativeFileOpenHandling() {
@@ -1403,7 +1457,7 @@ async function openDroppedFile(filePath) {
 
   try {
     setStatus('正在读取拖入文件…');
-    const bytes = await readFile(filePath);
+    const { bytes, fileVersion } = await readNativeTrackedDocument(filePath);
     const decoded = await decodeOpenedDocument(bytes, filePath);
 
     if (!canApplyOpenRequest(request)) {
@@ -1412,6 +1466,7 @@ async function openDroppedFile(filePath) {
 
     openDocument({
       filePath,
+      fileVersion,
       ...decoded
     });
     return true;
@@ -1421,7 +1476,7 @@ async function openDroppedFile(filePath) {
     }
 
     throw error;
-  }
+  } finally { finishOpenRequest(request); }
 }
 
 async function initializeNativeFileDrop() {
@@ -1457,8 +1512,10 @@ function setStatus(message) {
 }
 
 function beginOpenRequest() {
+  const requestId = ++state.openRequestId;
+  state.pendingOpenRequestId = requestId;
   return {
-    requestId: ++state.openRequestId,
+    requestId,
     documentId: state.documentId,
     revision: state.revision
   };
@@ -1468,8 +1525,12 @@ function canApplyOpenRequest(request) {
   return isOpenRequestCurrent(request, state);
 }
 
+function finishOpenRequest(request) {
+  if (state.pendingOpenRequestId === request.requestId) state.pendingOpenRequestId = null;
+}
 function invalidateOpenRequests() {
   state.openRequestId += 1;
+  state.pendingOpenRequestId = null;
 }
 
 function beginSuppressChanges() {
@@ -1679,7 +1740,10 @@ function refreshReader() {
     customHTMLSanitizer: sanitizeMarkdownHTML
   });
   enhanceRenderedMarkdown(viewerElement);
+  const richReady = enhanceRichMarkdown(viewerElement, { markdown, ast: viewer.toastMark?.getRootNode?.() });
+  setRichMarkdownFindMode(viewerElement, isFindReplaceOpen());
   scheduleImageHydration();
+  return richReady;
 }
 
 function setDirty(isDirty) {
@@ -1728,6 +1792,7 @@ function setDocument(
   byteSize = null,
   {
     browserFileHandle = null,
+    fileVersion = null,
     fileWritable = canOverwriteOpenedFile(filePath),
     lineEnding = '\n',
     hasBom = false,
@@ -1743,6 +1808,7 @@ function setDocument(
   const content = normalizeEditorText(markdown || '');
   const measuredSize = Number.isFinite(byteSize) ? byteSize : utf8ByteLength(content);
   const isLargeDocument = shouldUseLargeDocumentMode(measuredSize, content.length);
+  const initialMode = !isLargeDocument && hasRichMath(content) ? 'markdown' : 'wysiwyg';
 
   state.documentId += 1;
   state.draftId = crypto.randomUUID();
@@ -1750,6 +1816,8 @@ function setDocument(
   state.savedRevision = 0;
   state.currentFilePath = filePath;
   state.currentFileWritable = fileWritable;
+  state.fileVersion = fileVersion;
+  clearExternalConflict();
   state.browserFileHandle = browserFileHandle;
   state.textPack = textPack;
   state.textFormat = { lineEnding, hasBom };
@@ -1764,7 +1832,7 @@ function setDocument(
   markMobileReaderScrollProgrammatic();
   readerPanel.scrollTop = 0;
   largeFileEditor.scrollDOM.scrollTop = 0;
-  dispatchMobileChrome({ type: 'document-change', mode: 'wysiwyg' });
+  dispatchMobileChrome({ type: 'document-change', mode: initialMode });
   showEditorPanel();
 
   if (isLargeDocument) {
@@ -1772,13 +1840,13 @@ function setDocument(
   } else {
     const releaseSuppression = beginSuppressChanges();
     state.isLargeDocument = false;
-    state.mode = 'wysiwyg';
+    state.mode = initialMode;
     largeFileEditor.setState(createLargeFileEditorState());
     largeFilePanel.classList.add('hidden');
     largeFilePanel.setAttribute('aria-hidden', 'true');
     editorElement.classList.remove('hidden');
     editorElement.setAttribute('aria-hidden', 'false');
-    editor.changeMode('wysiwyg', true);
+    editor.changeMode(initialMode, true);
     editor.setMarkdown(content, false);
     updateModeButtons();
     updateCounts();
@@ -1796,6 +1864,7 @@ function openDocument({
   filePath,
   byteSize,
   browserFileHandle = null,
+  fileVersion = null,
   fileWritable = canOverwriteOpenedFile(filePath),
   lineEnding = '\n',
   hasBom = false,
@@ -1804,6 +1873,7 @@ function openDocument({
 }) {
   const isLargeDocument = setDocument(content, filePath, byteSize, {
     browserFileHandle,
+    fileVersion,
     fileWritable,
     lineEnding,
     hasBom,
@@ -1868,7 +1938,7 @@ async function openFile() {
 
     setStatus('打开失败');
     window.alert(`打开文件失败：${error.message || error}`);
-  }
+  } finally { finishOpenRequest(request); }
 }
 
 async function performSave(saveAs, snapshot) {
@@ -1888,12 +1958,15 @@ async function performSave(saveAs, snapshot) {
     const targetFileWritable = !saveAs && isCurrentDocument
       ? state.currentFileWritable
       : snapshot.fileWritable;
+    const expectedVersion = isCurrentDocument && isSameNativePath(state.currentFilePath, targetFilePath)
+      ? state.fileVersion : snapshot.fileVersion;
     const result = await saveMarkdownFile({
       filePath: targetFilePath,
       content: materialized.serializedContent,
       saveAs,
       browserFileHandle: targetBrowserHandle,
       fileWritable: targetFileWritable,
+      expectedVersion,
       textPack: snapshot.textPack,
       sourcePath: snapshot.filePath,
       targetFormat: snapshot.targetFormat || (snapshot.textPack ? 'textpack' : null)
@@ -1932,7 +2005,7 @@ async function performSave(saveAs, snapshot) {
       const decoded = decodeUtf8Document(new TextEncoder().encode(result.serializedContent), { preserveOriginal: !state.isLargeDocument });
       setDocument(decoded.content, result.filePath, utf8ByteLength(result.serializedContent), {
         ...decoded, textPack: result.textPack, fileWritable: result.fileWritable ?? false,
-        browserFileHandle: result.browserFileHandle ?? null
+        browserFileHandle: result.browserFileHandle ?? null, fileVersion: result.fileVersion ?? null
       });
       restoreDocumentPosition(mode, position);
       void workspaceController?.documentOpened();
@@ -1942,6 +2015,8 @@ async function performSave(saveAs, snapshot) {
 
     state.currentFilePath = result.filePath;
     state.currentFileWritable = result.fileWritable ?? snapshot.fileWritable;
+    state.fileVersion = result.fileVersion ?? null;
+    clearExternalConflict();
     state.browserFileHandle = result.browserFileHandle || snapshot.browserFileHandle;
     state.savedRevision = snapshot.revision;
     state.lastSavedContent = state.isLargeDocument ? null : materialized.content;
@@ -1956,7 +2031,9 @@ async function performSave(saveAs, snapshot) {
       : `已保存 ${getDisplayName(result.filePath)}`);
   } catch (error) {
     setStatus('保存失败');
-    window.alert(`保存文件失败：${error.message || error}`);
+    if (state.documentId === snapshot.documentId && String(error?.message || error).includes(FILE_CHANGED_MESSAGE)) {
+      showExternalConflict('changed');
+    } else window.alert(`保存文件失败：${error.message || error}`);
   } finally {
     state.activeSaveCount = Math.max(0, state.activeSaveCount - 1);
     updateSavingState();
@@ -1979,6 +2056,7 @@ function captureSaveSnapshot(_saveAs, targetFormat = null) {
     revision: state.revision,
     filePath: state.currentFilePath,
     fileWritable: state.currentFileWritable,
+    fileVersion: state.fileVersion,
     browserFileHandle: state.browserFileHandle,
     textPack: state.textPack,
     targetFormat,
@@ -2164,7 +2242,7 @@ function createVisibleFindSnapshot(
   root,
   { directNodeText = false, includeNodeIds = false } = {}
 ) {
-  const spans = [];
+  const spans = createFindSpanMap();
   const walker = document.createTreeWalker(
     root,
     NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT
@@ -2253,17 +2331,12 @@ function createVisibleFindSnapshot(
       });
     }
 
-    for (let index = 0; index < value.length; index += 1) {
-      text += value[index];
-      spans.push({
-        node: textNode,
-        from: textNodeOffset + index,
-        to: textNodeOffset + index + 1,
-        nodeId: Number.isFinite(nodeId) ? nodeId : null,
-        separator: false,
-        replaceable: false
-      });
-    }
+    text += value;
+    if (value.length) spans.appendLinear({
+      node: textNode, from: textNodeOffset, to: textNodeOffset + 1,
+      nodeId: Number.isFinite(nodeId) ? nodeId : null,
+      separator: false, replaceable: false
+    }, value.length);
 
     if (value) {
       previousBlock = block;
@@ -2409,9 +2482,7 @@ function refreshFindMatches({
   const matches = findTextMatches(snapshot.text, query);
   findReplaceState.matches = snapshot.kind === 'wysiwyg' && snapshot.spans
     ? matches.filter((match) => (
-      snapshot.spans
-        .slice(match.from, match.to)
-        .every((span) => span.replaceable !== false)
+      mappedTextAllReplaceable(snapshot.spans, match.from, match.to)
     ))
     : matches;
   findReplaceState.activeIndex = findMatchIndex(
@@ -2461,10 +2532,9 @@ function replaceMappedWysiwygRange(snapshot, from, to, replacement) {
     return false;
   }
 
-  const matchedSpans = snapshot.spans.slice(from, to);
   const isInlineReplacement =
     !/[\r\n]/.test(replacement) &&
-    matchedSpans.every((span) => !span.separator);
+    !mappedTextHasSeparator(snapshot.spans, from, to);
   const wysiwygView = editor.wwEditor?.view;
 
   if (isInlineReplacement && wysiwygView?.state?.tr) {
@@ -2678,6 +2748,7 @@ function openFindReplace() {
   if (!wasOpen) {
     selectedText = getSelectedFindText();
     findReplaceElements.panel.hidden = false;
+    setRichMarkdownFindMode(viewerElement, true);
     if (selectedText && selectedText.length <= 200 && !/[\r\n]/.test(selectedText)) {
       findReplaceElements.findInput.value = selectedText;
     }
@@ -2700,6 +2771,7 @@ function closeFindReplace({ restoreFocus = true } = {}) {
   findReplaceElements.panel.hidden = true;
   window.clearTimeout(findRefreshTimer);
   clearVisibleFindHighlights(viewerElement);
+  setRichMarkdownFindMode(viewerElement, false);
   setEditorFindHighlights(editor.mdEditor.view);
   setEditorFindHighlights(editor.wwEditor.view);
   largeFileEditor.dispatch({ effects: setLargeDocumentFindHighlights.of({ matches: [], activeIndex: -1 }) });
@@ -2892,6 +2964,12 @@ function getCurrentViewElements() {
 }
 
 function setMode(mode) {
+  if (mode === 'wysiwyg' && state.mode !== 'wysiwyg' && !state.isLargeDocument && hasRichMath(getCurrentMarkdown())) {
+    setStatus('公式文档请在源码模式编辑，阅读模式显示排版。');
+    return;
+  }
+  const unchangedSource = mode === 'markdown' && !state.isLargeDocument
+    && state.revision === state.savedRevision ? state.lastSavedContent : null;
   state.mode = mode;
   markMobileReaderScrollProgrammatic();
   dispatchMobileChrome({ type: 'mode-change', mode });
@@ -2921,6 +2999,7 @@ function setMode(mode) {
       // The app restores the viewport itself. Toast UI's cursor mapping can
       // point past the last source line after inserting adjacent image atoms.
       editor.changeMode(mode, true);
+      if (unchangedSource !== null && editor.getMarkdown() !== unchangedSource) editor.setMarkdown(unchangedSource, false);
       // ProseMirror must synchronize its DOM selection while taking focus.
       // Focusing the DOM directly leaves a delayed selectionchange that can
       // scroll to the old end-of-document cursor after viewport restoration.
@@ -3198,22 +3277,24 @@ function navigateDocumentHeading(heading, index) {
 
 async function openRecentDocument(record) {
   const request = beginOpenRequest();
-  let bytes;
-  if (isTauriRuntime()) {
-    await invoke('authorize_recent_file', { path: record.filePath });
-    bytes = await readFile(record.filePath);
-  } else {
-    const handle = record.browserFileHandle;
-    if (!handle) { await openFile(); return; }
-    let permission = await handle.queryPermission({ mode: 'read' });
-    if (permission !== 'granted') permission = await handle.requestPermission({ mode: 'read' });
-    if (permission !== 'granted') throw new Error('没有获得文件读取权限');
-    bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
-  }
-  const decoded = await decodeOpenedDocument(bytes, record.filePath);
-  if (!canApplyOpenRequest(request)) return;
-  openDocument({ filePath: record.filePath, ...decoded,
-    browserFileHandle: record.browserFileHandle, fileWritable: record.fileWritable && canOverwriteOpenedFile(record.filePath) });
+  try {
+    let bytes, fileVersion;
+    if (isTauriRuntime()) {
+      await invoke('authorize_recent_file', { path: record.filePath });
+      ({ bytes, fileVersion } = await readNativeTrackedDocument(record.filePath));
+    } else {
+      const handle = record.browserFileHandle;
+      if (!handle) { await openFile(); return; }
+      let permission = await handle.queryPermission({ mode: 'read' });
+      if (permission !== 'granted') permission = await handle.requestPermission({ mode: 'read' });
+      if (permission !== 'granted') throw new Error('没有获得文件读取权限');
+      ({ bytes, fileVersion } = await readBrowserTrackedDocument(handle));
+    }
+    const decoded = await decodeOpenedDocument(bytes, record.filePath);
+    if (!canApplyOpenRequest(request)) return;
+    openDocument({ filePath: record.filePath, fileVersion, ...decoded,
+      browserFileHandle: record.browserFileHandle, fileWritable: record.fileWritable && canOverwriteOpenedFile(record.filePath) });
+  } finally { finishOpenRequest(request); }
 }
 
 function enhanceCodeBlocks(root) {
@@ -3437,6 +3518,95 @@ workspaceController = createWorkspaceController({
   clearNative: () => isTauriRuntime() ? invoke('clear_recent_files') : undefined
 });
 workspaceController.init();
+
+function externalContext() {
+  return { documentId: state.documentId, revision: state.revision, fileVersion: state.fileVersion,
+    filePath: state.currentFilePath, browserFileHandle: state.browserFileHandle,
+    fileWritable: state.currentFileWritable, isDirty: state.isDirty, openRequestId: state.openRequestId };
+}
+function clearExternalConflict() {
+  document.getElementById('externalFileNotice').hidden = true;
+}
+function showExternalConflict(reason) {
+  const notice = document.getElementById('externalFileNotice');
+  const message = reason === 'unavailable'
+    ? '磁盘文件暂时无法读取或已移走。当前内容仍保留，可另存为。'
+    : '磁盘文件已被其他程序修改。当前编辑内容仍保留，请另存为或重新载入。';
+  const text = document.getElementById('externalFileNoticeText');
+  if (text.textContent !== message) text.textContent = message;
+  notice.hidden = false;
+  document.getElementById('externalFileCompare').disabled = reason === 'unavailable';
+}
+function canCheckExternalFile() {
+  return !document.hidden && state.pendingOpenRequestId == null && !state.activeSaveCount && !state.suppressChangeCount && !webPasteAbort
+    && !nativeClosePending && !document.querySelector('dialog[open]') && !imageExportInProgress;
+}
+async function readExternalVersion(snapshot) {
+  if (isTauriRuntime()) return invoke('get_document_version', { path: snapshot.filePath });
+  return browserFileVersion(await snapshot.browserFileHandle.getFile());
+}
+async function reloadExternalDocument(snapshot, { discard = false } = {}) {
+  const current = () => state.documentId === snapshot.documentId && state.revision === snapshot.revision
+    && state.fileVersion === snapshot.fileVersion && state.openRequestId === snapshot.openRequestId
+    && canCheckExternalFile();
+  if (!current() || (!discard && state.isDirty)) return;
+  try {
+    const { bytes, fileVersion } = isTauriRuntime()
+      ? await readNativeTrackedDocument(snapshot.filePath)
+      : await readBrowserTrackedDocument(snapshot.browserFileHandle);
+    const decoded = await decodeOpenedDocument(bytes, snapshot.filePath);
+    if (!current() || (!discard && state.isDirty)) return;
+    // Keep the reading location and mode, but treat the reload as a fresh
+    // document session so old undo/save/paste callbacks cannot affect it.
+    const position = captureDocumentPosition();
+    const mode = state.mode;
+    if (discard) await workspaceController.flush();
+    if (!current() || (!discard && state.isDirty)) return;
+    setDocument(decoded.content, snapshot.filePath, decoded.byteSize, { ...decoded, fileVersion,
+      browserFileHandle: snapshot.browserFileHandle, fileWritable: snapshot.fileWritable });
+    restoreDocumentPosition(mode, position);
+    setStatus(discard ? '已重新载入磁盘文档' : '已自动载入磁盘上的最新文档');
+  } catch (error) {
+    if (state.documentId === snapshot.documentId) {
+      showExternalConflict('unavailable');
+      setStatus(`重新载入失败：${error.message || error}`);
+    }
+  }
+}
+const externalMonitor = createExternalFileMonitor({ context: externalContext, readVersion: readExternalVersion,
+  reload: (snapshot) => reloadExternalDocument(snapshot), conflict: showExternalConflict,
+  clearConflict: clearExternalConflict, canCheck: canCheckExternalFile });
+const checkExternal = () => void externalMonitor.check().catch((error) => console.warn('检测外部修改失败', error));
+window.setInterval(checkExternal, 2000);
+window.addEventListener('focus', checkExternal);
+document.addEventListener('visibilitychange', checkExternal);
+document.getElementById('externalFileCompare').addEventListener('click', async () => {
+  const snapshot = externalContext();
+  try {
+    const { bytes } = isTauriRuntime() ? await readNativeTrackedDocument(snapshot.filePath)
+      : await readBrowserTrackedDocument(snapshot.browserFileHandle);
+    const decoded = await decodeOpenedDocument(bytes, snapshot.filePath);
+    if (state.documentId !== snapshot.documentId || state.revision !== snapshot.revision) return;
+    const preview = differencePreview(getCurrentMarkdown(), decoded.content);
+    document.getElementById('externalCompareSummary').textContent = preview.equal
+      ? '正文相同。图片附件或文件元数据仍可能有变化。'
+      : `从第 ${preview.line} 行起的差异预览（长内容会截断，仅用于比较，不修改文件）。`;
+    document.getElementById('externalCompareLocal').textContent = preview.equal ? '（正文相同）' : preview.local.text || '（空）';
+    document.getElementById('externalCompareDisk').textContent = preview.equal ? '（正文相同）' : preview.disk.text || '（空）';
+    document.getElementById('externalCompareDialog').showModal();
+  } catch (error) { setStatus(`读取磁盘内容失败：${error.message || error}`); }
+});
+for (const id of ['externalCompareClose', 'externalCompareDone']) {
+  document.getElementById(id).addEventListener('click', () => document.getElementById('externalCompareDialog').close());
+}
+document.getElementById('externalFileSaveCopy').addEventListener('click', () => saveFile(true));
+document.getElementById('externalFileReload').addEventListener('click', () => {
+  const snapshot = externalContext();
+  if (snapshot.fileVersion == null) return;
+  if (snapshot.isDirty && !window.confirm('重新载入磁盘文件会放弃当前未保存的修改。确定继续？')) return;
+  void reloadExternalDocument(snapshot, { discard: snapshot.isDirty });
+});
+
 initializeWindowsIntegration({
   document, nativeRuntime: isTauriRuntime(),
   platform: navigator.userAgentData?.platform || navigator.platform,

@@ -128,3 +128,12 @@ test('writes binary desktop documents through authorized atomic replacement', as
     { path: 'C:\\notes\\draft.textpack', content: [0x50, 0x4b, 0, 0xff, 0x80] }
   ]]);
 });
+
+test('passes an expected native version into the atomic save and returns metadata to the caller', async () => {
+  let command, payload, version;
+  const route = await writeNativeDocument({ filePath:'C:\\notes\\draft.md', content:'draft', expectedVersion:'old',
+    writeFile: async () => assert.fail('native atomic write expected'),
+    invoke: async (c,p) => { command=c; payload=p; return 'new'; }, onVersion: v => version=v });
+  assert.equal(route, 'atomic-path'); assert.equal(command, 'write_text_file_atomic');
+  assert.equal(payload.expectedVersion, 'old'); assert.equal(version,'new');
+});
